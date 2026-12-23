@@ -1,0 +1,15 @@
+# Units of `currency` for one EUR, from the European Central Bank through Frankfurter.
+table: fx_rates
+source: fx
+format: jsonl
+silver: fx_rates
+kind: current
+key: [rate_date, currency]
+columns:
+  rate_date: {type: date}
+  currency: {type: varchar}
+  rate: {type: double}
+rules:
+  - {id: R01_rate_date_missing, column: rate_date, check: required}
+  - {id: R02_currency_unknown, column: currency, check: in, value: [INR, USD]}
+  - {id: R03_rate_invalid, column: rate, check: min, value: 0.000001}

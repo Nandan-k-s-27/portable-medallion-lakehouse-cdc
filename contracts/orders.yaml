@@ -1,0 +1,22 @@
+table: orders
+source: shop
+format: parquet
+silver: orders
+kind: current
+key: [order_id]
+columns:
+  order_id: {type: bigint}
+  customer_id: {type: bigint}
+  order_ts: {type: timestamp}
+  status: {type: varchar}
+  currency: {type: varchar}
+  amount: {type: "decimal(18,2)"}
+  updated_at: {type: timestamp}
+reconcile: [order_ts, amount]
+rules:
+  - {id: R01_order_id_missing, column: order_id, check: required}
+  - {id: R02_customer_id_missing, column: customer_id, check: required}
+  - {id: R03_order_ts_invalid, column: order_ts, check: not_after_change}
+  - {id: R04_status_unknown, column: status, check: in, value: [placed, delivered, cancelled]}
+  - {id: R05_currency_unknown, column: currency, check: in, value: [INR, USD, EUR]}
+  - {id: R06_amount_invalid, column: amount, check: min, value: 0}

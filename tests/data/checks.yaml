@@ -1,0 +1,212 @@
+# One definition, every platform. Each query returns the rows that break the rule; none means pass.
+# A row still waiting in quarantine explains a missing parent, so relationship tests allow for it.
+
+keys:
+  - name: customer_changes_unique
+    sql: |
+      SELECT sequence_no FROM silver.customer_changes GROUP BY sequence_no HAVING COUNT(*) > 1
+  - name: customer_changes_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM silver.customer_changes WHERE sequence_no IS NULL
+  - name: orders_unique
+    sql: |
+      SELECT order_id FROM silver.orders GROUP BY order_id HAVING COUNT(*) > 1
+  - name: orders_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM silver.orders WHERE order_id IS NULL
+  - name: order_items_unique
+    sql: |
+      SELECT order_item_id FROM silver.order_items GROUP BY order_item_id HAVING COUNT(*) > 1
+  - name: order_items_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM silver.order_items WHERE order_item_id IS NULL
+  - name: returns_unique
+    sql: |
+      SELECT return_id FROM silver.returns GROUP BY return_id HAVING COUNT(*) > 1
+  - name: returns_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM silver.returns WHERE return_id IS NULL
+  - name: dim_customer_unique
+    sql: |
+      SELECT customer_sk FROM gold.dim_customer GROUP BY customer_sk HAVING COUNT(*) > 1
+  - name: dim_customer_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM gold.dim_customer WHERE customer_sk IS NULL
+  - name: fact_sales_unique
+    sql: |
+      SELECT order_item_id FROM gold.fact_sales GROUP BY order_item_id HAVING COUNT(*) > 1
+  - name: fact_sales_key_not_null
+    sql: |
+      SELECT 1 AS bad FROM gold.fact_sales WHERE order_item_id IS NULL
+
+relationships:
+  - name: fact_to_customer
+    sql: |
+      SELECT f.order_item_id FROM gold.fact_sales AS f
+      LEFT JOIN gold.dim_customer AS d ON f.customer_sk = d.customer_sk
+      WHERE d.customer_sk IS NULL
+  - name: fact_to_product
+    sql: |
+      SELECT f.order_item_id FROM gold.fact_sales AS f
+      LEFT JOIN gold.dim_product AS d ON f.product_id = d.product_id
+      WHERE d.product_id IS NULL
+  - name: fact_to_date
+    sql: |
+      SELECT f.order_item_id FROM gold.fact_sales AS f
+      LEFT JOIN gold.dim_date AS d ON f.order_date = d.date_day
+      WHERE d.date_day IS NULL
+  - name: fact_to_exactly_one_exchange_rate
+    sql: |
+      SELECT f.order_item_id FROM gold.fact_sales AS f
+      LEFT JOIN gold.fx_daily AS x ON f.order_date = x.date_day AND f.currency = x.currency
+      GROUP BY f.order_item_id
+      HAVING COUNT(x.to_inr) <> 1
+  - name: items_to_orders
+    sql: |
+      SELECT i.order_item_id FROM silver.order_items AS i
+      LEFT JOIN silver.orders AS p ON i.order_id = p.order_id AND NOT p.is_deleted
+      LEFT JOIN quarantine.rejected_rows AS q
+        ON q.source_table = 'orders' AND q.resolved_at IS NULL AND q.key_value = CAST(i.order_id AS VARCHAR)
+      WHERE NOT i.is_deleted AND p.order_id IS NULL AND q.reject_id IS NULL
+  - name: items_to_products
+    sql: |
+      SELECT i.order_item_id FROM silver.order_items AS i
+      LEFT JOIN silver.products AS p ON i.product_id = p.product_id AND NOT p.is_deleted
+      LEFT JOIN quarantine.rejected_rows AS q
+        ON q.source_table = 'products' AND q.resolved_at IS NULL AND q.key_value = CAST(i.product_id AS VARCHAR)
+      WHERE NOT i.is_deleted AND p.product_id IS NULL AND q.reject_id IS NULL
+
+values:
+  - name: order_status_known
+    sql: |
+      SELECT order_id FROM silver.orders
+      WHERE NOT is_deleted AND COALESCE(status, '') NOT IN ('placed', 'delivered', 'cancelled')
+  - name: order_currency_known
+    sql: |
+      SELECT order_id FROM silver.orders
+      WHERE NOT is_deleted AND COALESCE(currency, '') NOT IN ('INR', 'USD', 'EUR')
+  - name: change_operation_known
+    sql: |
+      SELECT sequence_no FROM silver.customer_changes WHERE COALESCE(op, '') NOT IN ('I', 'U', 'D')
+  - name: customer_segment_known
+    sql: |
+      SELECT customer_sk FROM gold.dim_customer
+      WHERE NOT is_deleted AND customer_id <> -1
+        AND segment NOT IN ('Consumer', 'Small Business', 'Enterprise')
+  - name: order_amount_not_negative
+    sql: |
+      SELECT order_id FROM silver.orders WHERE NOT is_deleted AND COALESCE(amount, -1) < 0
+  - name: fact_quantity_positive
+    sql: |
+      SELECT order_item_id FROM gold.fact_sales
+      WHERE COALESCE(quantity, 0) < 1 OR returned_quantity < 0 OR returned_quantity > quantity
+  - name: exchange_rate_positive
+    sql: |
+      SELECT rate_date FROM silver.fx_rates WHERE COALESCE(rate, 0) <= 0
+
+scd2:
+  - name: one_current_version
+    sql: |
+      SELECT customer_id FROM gold.dim_customer
+      GROUP BY customer_id
+      HAVING SUM(CASE WHEN is_current THEN 1 ELSE 0 END) <> 1
+  - name: no_gaps
+    sql: |
+      SELECT customer_id FROM (
+        SELECT customer_id, valid_from, valid_to,
+          LEAD(valid_from) OVER (PARTITION BY customer_id ORDER BY valid_from, valid_to) AS next_from
+        FROM gold.dim_customer
+      ) AS v
+      WHERE next_from > valid_to
+  - name: no_overlaps
+    sql: |
+      SELECT customer_id FROM (
+        SELECT customer_id, valid_from, valid_to,
+          LEAD(valid_from) OVER (PARTITION BY customer_id ORDER BY valid_from, valid_to) AS next_from
+        FROM gold.dim_customer
+      ) AS v
+      WHERE next_from < valid_to OR valid_to < valid_from
+  - name: fact_matches_one_version
+    sql: |
+      SELECT f.order_item_id
+      FROM gold.fact_sales AS f
+      LEFT JOIN gold.dim_customer AS d
+        ON f.customer_id = d.customer_id AND f.order_ts >= d.valid_from AND f.order_ts < d.valid_to
+      GROUP BY f.order_item_id, f.customer_sk
+      HAVING COUNT(d.customer_sk) > 1 OR COALESCE(MAX(d.customer_sk), 'unknown') <> f.customer_sk
+
+reconciliation:
+  - name: row_count_customers
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'rows_customers'
+        AND t.value <> (SELECT COUNT(*) FROM ops.current_customers)
+  - name: row_count_products
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'rows_products'
+        AND t.value <> (SELECT COUNT(*) FROM ops.current_products)
+  - name: row_count_orders
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'rows_orders'
+        AND t.value <> (SELECT COUNT(*) FROM ops.current_orders)
+  - name: row_count_order_items
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'rows_order_items'
+        AND t.value <> (SELECT COUNT(*) FROM ops.current_order_items)
+  - name: daily_order_amount
+    sql: |
+      SELECT COALESCE(s.grain, l.grain) AS order_day
+      FROM (
+        SELECT grain, value FROM ops.source_totals
+        WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND metric = 'daily_amount'
+      ) AS s
+      FULL OUTER JOIN (
+        SELECT CAST(CAST(order_ts AS DATE) AS VARCHAR) AS grain, SUM(COALESCE(amount, 0)) AS value
+        FROM ops.current_orders GROUP BY 1
+      ) AS l ON s.grain = l.grain
+      WHERE s.grain IS NULL OR l.grain IS NULL OR s.value <> l.value
+  - name: key_hash_order_items
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'key_hash_order_items'
+        AND t.value <> (
+          SELECT COALESCE(SUM((order_item_id % 1000003) * (order_item_id % 1000003)), 0) FROM ops.current_order_items
+        )
+
+freshness:
+  - name: shop_extracted_within_26_hours
+    sql: |
+      SELECT 1 AS bad
+      FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'shop' AND status = 'ok') AS s
+      WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
+  - name: partner_extracted_within_26_hours
+    sql: |
+      SELECT 1 AS bad
+      FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'partner' AND status = 'ok') AS s
+      WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
+  - name: fx_extracted_within_26_hours
+    sql: |
+      SELECT 1 AS bad
+      FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'fx' AND status = 'ok') AS s
+      WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
+  - name: daily_volume_in_normal_band
+    sql: |
+      WITH daily AS (
+        SELECT CAST(order_ts AS DATE) AS order_day, COUNT(*) AS orders,
+          ROW_NUMBER() OVER (ORDER BY CAST(order_ts AS DATE) DESC) AS age
+        FROM silver.orders WHERE NOT is_deleted GROUP BY 1
+      ),
+      normal AS (
+        SELECT MEDIAN(orders) AS typical FROM daily WHERE age BETWEEN 2 AND 29
+      )
+      SELECT d.order_day FROM daily AS d CROSS JOIN normal AS n
+      WHERE d.age = 1 AND (d.orders < 0.3 * n.typical OR d.orders > 3 * n.typical)
+
+quarantine:
+  - name: every_reject_names_a_rule
+    sql: |
+      SELECT reject_id FROM quarantine.rejected_rows
+      WHERE failed_rules IS NULL OR failed_rules NOT LIKE 'R%'

@@ -1,0 +1,21 @@
+table: order_items
+source: shop
+format: parquet
+silver: order_items
+kind: current
+key: [order_item_id]
+columns:
+  order_item_id: {type: bigint}
+  order_id: {type: bigint}
+  product_id: {type: bigint}
+  quantity: {type: integer}
+  unit_price: {type: "decimal(18,2)"}
+  unit_cost: {type: "decimal(18,2)"}
+  updated_at: {type: timestamp}
+rules:
+  - {id: R01_order_item_id_missing, column: order_item_id, check: required}
+  - {id: R02_order_id_missing, column: order_id, check: required}
+  - {id: R03_product_id_missing, column: product_id, check: required}
+  - {id: R04_quantity_invalid, column: quantity, check: min, value: 1}
+  - {id: R05_unit_price_invalid, column: unit_price, check: min, value: 0}
+  - {id: R06_unit_cost_invalid, column: unit_cost, check: min, value: 0}

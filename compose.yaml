@@ -1,0 +1,59 @@
+# Everything binds to 127.0.0.1: this stack is for one laptop.
+name: medallion
+
+services:
+  postgres:
+    image: postgres:18.7
+    environment:
+      POSTGRES_DB: ${PGDATABASE}
+      POSTGRES_USER: ${PGUSER}
+      POSTGRES_PASSWORD: ${PGPASSWORD}
+      PARTNER_DB_PASSWORD: ${PARTNER_DB_PASSWORD}
+      TZ: UTC
+    command: ["postgres", "-c", "max_wal_size=2GB", "-c", "shared_buffers=256MB"]
+    ports: ["127.0.0.1:${PGPORT}:5432"]
+    volumes:
+      # Postgres 18 images keep data in a versioned folder below this path.
+      - pgdata:/var/lib/postgresql
+      - ./source/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # TCP on purpose: the init phase only listens on the socket, so this waits for the init scripts.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    mem_limit: 1g
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-ip.bind=0.0.0.0", "-master.volumeSizeLimitMB=256"]
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+    ports: ["127.0.0.1:${S3_PORT}:8333"]
+    volumes: ["seaweed:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz || exit 1"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    mem_limit: 768m
+
+  partner-api:
+    build: ./source/partner_api
+    environment:
+      DATABASE_URL: postgresql://partner_api:${PARTNER_DB_PASSWORD}@postgres:5432/${PGDATABASE}
+      DRIFT_MODE: ${DRIFT_MODE:-none}
+    ports: ["127.0.0.1:${PARTNER_PORT}:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 2s
+      timeout: 4s
+      retries: 60
+    mem_limit: 256m
+
+volumes:
+  pgdata:
+  seaweed:

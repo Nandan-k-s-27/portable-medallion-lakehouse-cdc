@@ -1,0 +1,18 @@
+table: products
+source: shop
+format: parquet
+silver: products
+kind: current
+key: [product_id]
+columns:
+  product_id: {type: bigint}
+  sku: {type: varchar}
+  name: {type: varchar}
+  category: {type: varchar}
+  list_price: {type: "decimal(18,2)"}
+  is_active: {type: boolean}
+  updated_at: {type: timestamp}
+rules:
+  - {id: R01_product_id_missing, column: product_id, check: required}
+  - {id: R02_sku_missing, column: sku, check: required}
+  - {id: R03_list_price_invalid, column: list_price, check: min, value: 0}

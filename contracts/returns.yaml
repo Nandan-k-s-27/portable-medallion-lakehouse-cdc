@@ -1,0 +1,20 @@
+# From the partner API. If the partner renames a column, rows go to quarantine; add the new name
+# under `aliases` and run `medallion load --replay <batch>` to recover them from Bronze.
+table: returns
+source: partner
+format: jsonl
+silver: returns
+kind: current
+key: [return_id]
+columns:
+  event_id: {type: bigint}
+  return_id: {type: bigint}
+  order_item_id: {type: bigint}
+  quantity: {type: integer, aliases: []}
+  reason: {type: varchar}
+  returned_at: {type: timestamp}
+rules:
+  - {id: R01_return_id_missing, column: return_id, check: required}
+  - {id: R02_order_item_id_missing, column: order_item_id, check: required}
+  - {id: R03_quantity_missing, column: quantity, check: required}
+  - {id: R04_quantity_invalid, column: quantity, check: min, value: 1}
