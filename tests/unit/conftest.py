@@ -2,9 +2,11 @@
 the Snowflake adapter, whose SQL runs in fakesnow, a local emulator (not on Snowflake itself)."""
 
 import hashlib
+import importlib
 import json
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -31,6 +33,17 @@ class EmulatedSnowflake(SnowflakePlatform):
             pq.write_table(pa.Table.from_pylist(records, schema=SCHEMA), local)
             entry = {**entry, "format": "parquet"}
         super().load_file(table, batch, entry, local, loaded_at)
+
+
+def _stage_files(real):
+    """fakesnow 0.14.2 rejects COPY ... FILES from its own stage folder unless the path starts with
+    something like a URL scheme. "C:" passes for one on Windows; "/tmp/..." on Linux does not."""
+    from fakesnow.transforms import stage
+
+    def source_urls(source: str, files: list[str]) -> list[str]:
+        return [source + file for file in files] if stage.is_internal(source) else real(source, files)
+
+    return source_urls
 
 
 class Lake:
@@ -117,7 +130,8 @@ def emulator():
     import fakesnow
     import snowflake.connector
 
-    with fakesnow.patch():
+    copy_into = importlib.import_module("fakesnow.copy_into")
+    with patch.object(copy_into, "_source_urls", _stage_files(copy_into._source_urls)), fakesnow.patch():
         platform = EmulatedSnowflake(snowflake.connector.connect(database="MEDALLION", schema="PUBLIC"))
         platform.execute("CREATE SCHEMA ops")
         platform.execute("CREATE STAGE ops.landing")
