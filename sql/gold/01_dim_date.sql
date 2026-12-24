@@ -1,11 +1,12 @@
--- 2024-01-01 to 2034-12-31. The Indian financial year runs from April to March.
+-- 2010-01-01 to 2034-12-31; the orders contract rejects older dates.
+-- The Indian financial year runs from April to March.
 INSERT INTO gold.dim_date
 WITH digits AS (
   SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
   UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9
 ),
 days AS (
-  SELECT CAST(DATE '2024-01-01' + (a.n + 10 * b.n + 100 * c.n + 1000 * d.n) AS DATE) AS date_day
+  SELECT CAST(DATE '2010-01-01' + (a.n + 10 * b.n + 100 * c.n + 1000 * d.n) AS DATE) AS date_day
   FROM digits AS a CROSS JOIN digits AS b CROSS JOIN digits AS c CROSS JOIN digits AS d
 ),
 parts AS (

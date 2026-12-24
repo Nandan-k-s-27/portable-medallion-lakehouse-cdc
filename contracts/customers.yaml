@@ -18,3 +18,4 @@ rules:
   - {id: R02_full_name_missing, column: full_name, check: required}
   - {id: R03_city_missing, column: city, check: required}
   - {id: R04_segment_unknown, column: segment, check: in, value: [Consumer, Small Business, Enterprise]}
+  - {id: R05_customer_id_invalid, column: customer_id, check: min, value: 0}   # -1 is the unknown customer

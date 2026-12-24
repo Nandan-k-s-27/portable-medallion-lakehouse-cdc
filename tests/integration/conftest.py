@@ -1,5 +1,8 @@
 """Each test gets its own Postgres database inside the Compose stack and its own landing folder,
-so the tests can run in parallel and never touch the data you are playing with."""
+so the tests never touch the data you are playing with.
+
+Run them in one process and with nothing else writing to that Postgres: an open transaction in any database
+of the cluster holds back the window of all of them."""
 
 import sys
 import threading

@@ -12,7 +12,7 @@ columns:
   currency: {type: varchar}
   amount: {type: "decimal(18,2)"}
   updated_at: {type: timestamp}
-reconcile: [order_ts, amount]
+reconcile: [order_ts, amount, status]
 rules:
   - {id: R01_order_id_missing, column: order_id, check: required}
   - {id: R02_customer_id_missing, column: customer_id, check: required}
@@ -20,3 +20,4 @@ rules:
   - {id: R04_status_unknown, column: status, check: in, value: [placed, delivered, cancelled]}
   - {id: R05_currency_unknown, column: currency, check: in, value: [INR, USD, EUR]}
   - {id: R06_amount_invalid, column: amount, check: min, value: 0}
+  - {id: R07_order_ts_too_old, column: order_ts, check: not_before, value: "2010-01-01"}   # where dim_date starts

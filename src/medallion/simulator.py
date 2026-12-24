@@ -69,7 +69,9 @@ class Simulator:
                 " (seed int, orders_per_day int, next_day date)"
             )
             if self.conn.execute("SELECT 1 FROM sim.state").fetchone():
-                raise SystemExit("Already seeded. Use `medallion simulate`, or `docker compose down -v` first.")
+                raise SystemExit(
+                    "Already seeded. Use `medallion simulate`, or run `docker compose down -v` and delete .data/."
+                )
             self.conn.execute("INSERT INTO sim.state VALUES (%s, %s, %s)", (seed, shape.orders_per_day, start))
             self._clock(start, 0)
             rng = random.Random(f"{seed}:seed")

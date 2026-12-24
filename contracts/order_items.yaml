@@ -12,6 +12,7 @@ columns:
   unit_price: {type: "decimal(18,2)"}
   unit_cost: {type: "decimal(18,2)"}
   updated_at: {type: timestamp}
+reconcile: [quantity, unit_price]
 rules:
   - {id: R01_order_item_id_missing, column: order_item_id, check: required}
   - {id: R02_order_id_missing, column: order_id, check: required}

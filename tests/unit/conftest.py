@@ -55,18 +55,18 @@ class Lake:
         self.change_id = 0
 
     def empty(self) -> None:
-        """Back to a freshly created lakehouse. dim_date is fixed, so it stays."""
+        """Back to a freshly created lakehouse. dim_date and the layout are fixed, so they stay."""
         tables = self.platform.execute(
             "SELECT table_schema, table_name FROM information_schema.tables WHERE table_type = 'BASE TABLE'"
         )
         for schema, table in tables:
-            if schema.lower() in SCHEMAS and table.lower() != "dim_date":
+            if schema.lower() in SCHEMAS and table.lower() not in ("dim_date", "layout"):
                 self.platform.execute(f"DELETE FROM {schema}.{table}")
         self.platform.script(SQL / "gold/02_unknown_members.sql")
 
     # --- building batches ------------------------------------------------------------------
 
-    def land(self, *changes: tuple, number: int | None = None, fx: dict | None = None) -> str:
+    def land(self, *changes: tuple, number=None, fx: dict | None = None, extracted_at="2026-01-01 00:00:00") -> str:
         """Land one batch. A change is (table, op, changed_at, payload[, sequence_no])."""
         self.number = number or self.number + 1
         batch = batch_id(self.number)
@@ -93,7 +93,7 @@ class Lake:
         manifest = {
             "batch_id": batch,
             "batch_no": self.number,
-            "extracted_at": "2026-01-01 00:00:00",
+            "extracted_at": extracted_at,
             "sources": {s: {"status": "ok", "rows": 0} for s in ("shop", "partner", "fx")},
             "files": writer.files,
             "source_totals": {"consistent": False, "metrics": [["rows_orders", "all", "0"]]},

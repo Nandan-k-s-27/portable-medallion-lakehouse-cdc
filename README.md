@@ -41,9 +41,13 @@ What makes it hold up:
   shuffling or rebuilding batches gives the same Gold, tested on random histories.
 - **Rejected rows are accounted for.** Reconciliation with Postgres counts accepted *plus* quarantined
   rows, so "it balances" cannot hide a loss.
+- **Wrong answers are not published.** 51 data tests follow the rows from Postgres to Gold. If one that
+  guards the numbers fails, `medallion run` writes no answers and says so in its exit code.
+- **A rebuild checks before it drops.** Every landed file has to be there and intact first.
 - **Rules are data.** Columns and quality rules live in [`contracts/`](contracts); SQL is generated.
 
-More: [architecture](docs/architecture.md), [runbook](docs/runbook.md), [decisions](docs/adr).
+More: [architecture](docs/architecture.md), [deployment](docs/deployment.md), [runbook](docs/runbook.md),
+[decisions](docs/adr), [engineering audit](docs/engineering-audit.md).
 
 ## Run it
 
@@ -54,7 +58,7 @@ cp .env.example .env
 docker compose up -d --build --wait
 uv sync
 uv run medallion seed        # 240 days of simulated trading
-uv run medallion run         # extract, load, 40 data tests, five answers as CSV
+uv run medallion run         # extract, load, 51 data tests, five answers as CSV
 ```
 
 ### Demo: history that does not move
@@ -71,9 +75,9 @@ uv run medallion history 11          # two versions; past revenue stays with the
 ```bash
 uv run medallion drift rename_column
 uv run medallion simulate --days 3
-uv run medallion run                 # reports the drift; returns go to quarantine, the rest loads
+uv run medallion run                 # reports the drift; returns go to quarantine, the rest loads (exit code 4)
 uv run medallion status
-# add `qty` to the aliases of `quantity` in contracts/returns.yaml, then:
+# in contracts/returns.yaml change `aliases: []` of `quantity` to `aliases: [qty]`, then:
 uv run medallion load --replay b000003
 uv run medallion drift none
 ```
@@ -83,7 +87,7 @@ uv run medallion drift none
 ```bash
 uv run pytest tests/unit -n 3 -k "not snowflake-emulated"
 uv run pytest tests/unit -n 3 -k snowflake-emulated
-uv run pytest tests/integration -n 2     # needs the Compose stack
+uv run pytest tests/integration          # needs the Compose stack; one process, they share a Postgres
 ```
 
 The emulated half is slow because `fakesnow` translates every statement in Python. Use fewer workers
@@ -102,7 +106,7 @@ uv run medallion compare .data/answers/duckdb .data/answers/snowflake
 
 ## What I measured
 
-DuckDB platform, 23 December 2026, 157 days of simulated trading:
+DuckDB platform, 23 December 2026, 157 days of simulated trading, with the 40 data tests of that version:
 
 | Batch | Rows landed | Quarantined | Data tests |
 |---|---|---|---|
@@ -112,7 +116,7 @@ DuckDB platform, 23 December 2026, 157 days of simulated trading:
 
 Dropping every layer and rebuilding from the landed files gave the same five answers, byte for byte.
 
-Each of the 40 data tests is also shown to *fail* on data damaged in the way it should catch.
+Each data test (51 today) is also shown to *fail* on data damaged in the way it should catch.
 
 **Not measured:** load times, because the laptop was short of memory during these runs and the numbers
 would mislead; the `full` profile (500,000 orders); anything on a real Snowflake account.

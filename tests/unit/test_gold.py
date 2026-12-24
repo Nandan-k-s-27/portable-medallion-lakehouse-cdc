@@ -11,6 +11,7 @@ BASE = [
     ("products", "I", "2025-01-01 00:00:00", product(1)),
     ("customers", "I", "2025-01-01 00:00:00", customer(1)),
 ]
+T0 = "2025-03-10 12:00:00"
 FX = {"2025-01-01": {"INR": 100.0, "USD": 1.25}}
 
 
@@ -105,6 +106,40 @@ def test_a_return_reduces_net_revenue_even_when_it_arrives_before_the_sale(lake)
     assert lake.rows(sql) == [(200, 0, 0)]
 
 
+@pytest.mark.parametrize("order_of_loading", [(0, 1, 2), (0, 2, 1), (2, 1, 0), (0, 1, 2, 1)])
+def test_a_return_moved_to_another_line_leaves_the_first_line_whole(lake, order_of_loading):
+    batches = [
+        lake.land(
+            *BASE,
+            ("orders", "I", "2025-03-10 12:00:00", order(1), 1),
+            ("order_items", "I", "2025-03-10 12:00:00", item(1), 2),
+            ("orders", "I", "2025-03-10 12:00:00", order(2), 3),
+            ("order_items", "I", "2025-03-10 12:00:00", item(2, 2), 4),
+        ),
+        lake.land(("returns", "U", "2025-03-20 00:00:00", returned(1, 1), 1)),
+        lake.land(("returns", "U", "2025-03-21 00:00:00", returned(1, 2), 2)),
+    ]
+    lake.load(*[batches[i] for i in order_of_loading])
+    assert lake.rows("SELECT order_item_id, returned_quantity, net_amount FROM gold.fact_sales ORDER BY 1") == [
+        (1, 0, 200),
+        (2, 1, 100),
+    ]
+
+
+def test_the_largest_amounts_the_source_can_hold_still_load(lake):
+    huge = item(1, quantity=2_147_483_647, unit_price=9000000000000000.0, unit_cost=0.0)
+    lake.add(*BASE, ("orders", "I", "2025-03-10 12:00:00", order(1)), ("order_items", "I", T0, huge), fx=FX)
+    assert lake.rows("SELECT gross_amount FROM gold.fact_sales")[0][0] == 2_147_483_647 * 9_000_000_000_000_000
+    assert lake.rows("SELECT net_revenue_inr FROM gold.q5_monthly_revenue")[0][0] > 0
+
+
+def test_values_that_only_differ_in_where_the_separator_is_are_different(lake):
+    lake.add(*BASE, ("customers", "U", "2025-02-01 00:00:00", customer(1, "Pune|A", "Consumer", full_name="X")))
+    lake.add(("customers", "U", "2025-02-02 00:00:00", customer(1, "Pune", "Consumer", full_name="X|Pune")))
+    lake.add(("customers", "U", "2025-02-03 00:00:00", customer(1, "Pune|Pune", "Consumer", full_name="X")))
+    assert len(versions(lake)) == 4
+
+
 def test_a_deleted_order_leaves_the_fact_table(lake):
     lake.add(
         *BASE,
@@ -168,7 +203,7 @@ def test_the_financial_year_starts_in_april(lake):
         "SELECT financial_year, financial_quarter FROM gold.dim_date"
         " WHERE date_day IN (DATE '2026-03-31', DATE '2026-04-01') ORDER BY date_day"
     ) == [("FY2025-26", 4), ("FY2026-27", 1)]
-    assert lake.rows("SELECT COUNT(*), COUNT(DISTINCT date_day) FROM gold.dim_date") == [(4018, 4018)]
+    assert lake.rows("SELECT COUNT(*), COUNT(DISTINCT date_day) FROM gold.dim_date") == [(9131, 9131)]
 
 
 # --- the property that matters: order of arrival, replays and rebuilds change nothing -----------

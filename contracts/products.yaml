@@ -16,3 +16,4 @@ rules:
   - {id: R01_product_id_missing, column: product_id, check: required}
   - {id: R02_sku_missing, column: sku, check: required}
   - {id: R03_list_price_invalid, column: list_price, check: min, value: 0}
+  - {id: R04_product_id_invalid, column: product_id, check: min, value: 0}   # -1 is the unknown product

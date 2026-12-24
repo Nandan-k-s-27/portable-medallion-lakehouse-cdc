@@ -1,7 +1,8 @@
 """Returns partner API. Its schema can be made to shift without warning.
 
 Drift modes: none, add_column, rename_column (quantity -> qty), type_change (quantity -> "2 pcs").
-Set DRIFT_MODE at start, or PUT /admin/drift/{mode} while it runs.
+Set DRIFT_MODE at start, or PUT /admin/drift/{mode} while it runs. The database comes from DATABASE_URL
+or the usual PG* variables.
 """
 
 import os
@@ -35,7 +36,7 @@ def health() -> dict:
 
 @app.get("/v1/returns")
 def returns(after: int = Query(0, ge=0), limit: int = Query(5000, ge=1, le=10000)) -> dict:
-    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as conn:
+    with psycopg.connect(os.environ.get("DATABASE_URL", ""), row_factory=dict_row) as conn:
         rows = conn.execute(
             "SELECT event_id, return_id, order_item_id, quantity, reason, returned_at"
             " FROM partner.returns WHERE event_id > %s ORDER BY event_id LIMIT %s",

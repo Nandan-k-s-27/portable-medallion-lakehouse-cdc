@@ -10,7 +10,10 @@ CREATE TABLE IF NOT EXISTS ops.batches (
   totals_consistent BOOLEAN, rows_landed BIGINT, rows_rejected BIGINT
 );
 CREATE TABLE IF NOT EXISTS ops.batch_sources (
-  batch_id VARCHAR, source VARCHAR, status VARCHAR, rows_landed BIGINT, extracted_at TIMESTAMP
+  batch_id VARCHAR, source VARCHAR, status VARCHAR, rows_landed BIGINT, extracted_at TIMESTAMP, error VARCHAR
+);
+CREATE TABLE IF NOT EXISTS ops.batch_tables (
+  batch_id VARCHAR, table_name VARCHAR, new_rows BIGINT, new_rejected BIGINT
 );
 CREATE TABLE IF NOT EXISTS ops.source_totals (
   batch_id VARCHAR, metric VARCHAR, grain VARCHAR, value DECIMAL(38, 2)
@@ -39,5 +42,5 @@ CREATE TABLE IF NOT EXISTS gold.fact_sales (
   order_item_id BIGINT, order_id BIGINT, customer_sk VARCHAR, customer_id BIGINT, product_id BIGINT,
   order_ts TIMESTAMP, order_date DATE, order_status VARCHAR, currency VARCHAR,
   quantity INTEGER, returned_quantity INTEGER, unit_price DECIMAL(18, 2), unit_cost DECIMAL(18, 2),
-  gross_amount DECIMAL(18, 2), net_amount DECIMAL(18, 2), margin_amount DECIMAL(18, 2)
+  gross_amount DECIMAL(38, 2), net_amount DECIMAL(38, 2), margin_amount DECIMAL(38, 2)
 );

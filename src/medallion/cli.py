@@ -1,9 +1,16 @@
-"""medallion: simulate, extract, load, check and answer."""
+"""medallion: simulate, extract, load, check and answer.
+
+Exit codes: 0 fine, 1 error, 2 wrong usage, 3 data tests failed and no answers were written, 4 answers
+written but a source failed or an alert is open, 5 another run is in progress.
+"""
 
 import argparse
 import logging
+import os
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -11,10 +18,14 @@ import httpx
 from . import answers, pipeline
 from .checks import run_checks
 from .config import DATA, env
-from .extractor import extract
-from .landing import open_landing
-from .platforms import Platform, open_platform
+from .extractor import AlreadyRunning, extract
+from .landing import Landing, open_landing
+from .platforms import Busy, Platform, open_platform
 from .simulator import PROFILES, Simulator
+
+log = logging.getLogger(__name__)
+
+ERROR, CHECKS_FAILED, DEGRADED, BUSY = 1, 3, 4, 5
 
 
 def _table(names: list[str], rows: list[tuple]) -> None:
@@ -48,21 +59,49 @@ def cmd_extract(_args) -> int:
     for change in manifest["drift"]:
         print(f"schema drift in {change['table']}: new {change['unexpected']}, missing {change['missing']}")
     print(f"extracted in {time.perf_counter() - started:.1f} s")
-    return 0
+    return DEGRADED if any(s["status"] != "ok" for s in manifest["sources"].values()) else 0
 
 
-def _with_platform(args) -> Platform:
-    platform = open_platform(args.platform)
-    pipeline.init(platform)
-    return platform
+@contextmanager
+def _writable(args) -> Iterator[Platform]:
+    """The lakehouse, ready to load. What goes wrong before the first load is put in the run log."""
+    with open_platform(args.platform) as platform:
+        with _recorded(platform):
+            pipeline.init(platform)
+        yield platform
+
+
+@contextmanager
+def _recorded(platform: Platform, step: str = "load") -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        pipeline.record_failure(platform, step, error)
+        raise
+
+
+def _pending(platform: Platform, landing: Landing) -> list[str]:
+    with _recorded(platform):
+        return pipeline.pending(platform, landing)
+
+
+def _readable(args) -> Platform:
+    return open_platform(args.platform, read_only=True)
 
 
 def cmd_load(args) -> int:
-    platform, landing = _with_platform(args), open_landing()
-    if args.rebuild:
-        print("rebuilt from", pipeline.rebuild(platform, landing), "batches")
+    landing = open_landing()
+    if args.rebuild:  # without init(): it refuses tables of an older layout, which is what a rebuild is for
+        with open_platform(args.platform) as platform, _recorded(platform, "rebuild"):
+            print("rebuilt from", pipeline.rebuild(platform, landing), "batches")
         return 0
-    batches = [args.replay] if args.replay else pipeline.pending(platform, landing)
+    if args.replay and args.replay not in landing.batches():
+        raise SystemExit(f"There is no batch {args.replay!r} in the landing zone.")
+    with _writable(args) as platform:
+        return _load(platform, landing, [args.replay] if args.replay else _pending(platform, landing))
+
+
+def _load(platform: Platform, landing: Landing, batches: list[str]) -> int:
     for batch in batches:
         started = time.perf_counter()
         result = pipeline.load(platform, landing, batch)
@@ -76,20 +115,38 @@ def cmd_load(args) -> int:
 
 
 def cmd_check(args) -> int:
-    results = run_checks(_with_platform(args))
-    _table(["group", "test", "status", "offending"], [(r.group, r.name, r.status, r.offending) for r in results])
+    with _readable(args) as platform:
+        return _check(platform)
+
+
+def _check(platform: Platform) -> int:
+    results = run_checks(platform)
+    _table(
+        ["group", "test", "status", "severity", "offending"],
+        [(r.group, r.name, r.status, r.severity if r.status == "fail" else "", r.offending) for r in results],
+    )
     count = {s: sum(r.status == s for r in results) for s in ("pass", "fail", "skip")}
     print(f"\n{count['pass']} passed, {count['fail']} failed, {count['skip']} skipped")
     if count["skip"]:
         print("skipped: a source transaction was open during extraction, so totals cannot be compared")
-    return 1 if count["fail"] else 0
+    failed = {r.severity for r in results if r.status == "fail"}
+    return CHECKS_FAILED if "gate" in failed else DEGRADED if "alert" in failed else 0
 
 
 def cmd_answers(args) -> int:
-    folder = Path(args.out) if args.out else DATA / "answers" / args.platform
-    for path in answers.write(_with_platform(args), folder):
-        print(path)
-    return 0
+    """Check first, always: numbers that may be wrong are not written."""
+    with _readable(args) as platform:
+        checked = _check(platform)
+        if checked == CHECKS_FAILED:
+            print(f"the answers were not written; any files in {_answers_folder(args)} are from an earlier run")
+            return checked
+        for path in answers.write(platform, _answers_folder(args)):
+            print(path)
+    return checked
+
+
+def _answers_folder(args) -> Path:
+    return Path(args.out) if args.out else DATA / "answers" / args.platform
 
 
 def cmd_compare(args) -> int:
@@ -99,16 +156,38 @@ def cmd_compare(args) -> int:
 
 
 def cmd_run(args) -> int:
-    return cmd_extract(args) or cmd_load(args) or cmd_check(args) or cmd_answers(args)
+    with _writable(args) as platform:  # a wrong bucket or an old layout: say so before a batch is written
+        _pending(platform, open_landing())
+    try:
+        extracted = cmd_extract(args)
+    except AlreadyRunning:
+        raise
+    except Exception as error:
+        with open_platform(args.platform) as platform:
+            pipeline.record_failure(platform, "extract", error)
+        raise
+    cmd_load(args)
+    return cmd_answers(args) or extracted
 
 
 def cmd_status(args) -> int:
-    platform = _with_platform(args)
+    with _readable(args) as platform:
+        return _status(platform)
+
+
+def _status(platform: Platform) -> int:
     print("Last runs")
     _table(
         *platform.columns(
-            "SELECT batch_id, started_at, status, rows_read, rows_rejected, error"
+            "SELECT pipeline, batch_id, started_at, status, rows_read, rows_rejected, error"
             " FROM ops.run_log ORDER BY started_at DESC LIMIT 10"
+        )
+    )
+    print("\nSources in the newest batch")
+    _table(
+        *platform.columns(
+            "SELECT source, status, rows_landed, extracted_at, error FROM ops.batch_sources"
+            " WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches) ORDER BY source"
         )
     )
     print("\nQuarantine")
@@ -123,12 +202,13 @@ def cmd_status(args) -> int:
 
 
 def cmd_history(args) -> int:
-    _table(
-        *_with_platform(args).columns(
-            "SELECT city, segment, valid_from, valid_to, is_current, is_deleted FROM gold.dim_customer"
-            f" WHERE customer_id = {int(args.customer_id)} ORDER BY valid_from"
+    with _readable(args) as platform:
+        _table(
+            *platform.columns(
+                "SELECT city, segment, valid_from, valid_to, is_current, is_deleted FROM gold.dim_customer"
+                f" WHERE customer_id = {int(args.customer_id)} ORDER BY valid_from"
+            )
         )
-    )
     return 0
 
 
@@ -146,7 +226,7 @@ def cmd_drift(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(prog="medallion", description=__doc__)
     commands = parser.add_subparsers(required=True, metavar="command")
 
@@ -164,9 +244,10 @@ def main(argv: list[str] | None = None) -> int:
     add("simulate", cmd_simulate, "trade for some more days").add_argument("--days", type=int, default=1)
     add("extract", cmd_extract, "land one batch of changes")
     load = add("load", cmd_load, "load every landed batch that is not loaded yet", platform=True)
+    load = load.add_mutually_exclusive_group()
     load.add_argument("--replay", metavar="BATCH", help="load one batch again")
     load.add_argument("--rebuild", action="store_true", help="drop all layers and load every batch again")
-    add("check", cmd_check, "run the 40 data tests", platform=True)
+    add("check", cmd_check, "run the data tests", platform=True)
     add("answers", cmd_answers, "write the five answers as CSV", platform=True).add_argument("--out")
     add("run", cmd_run, "extract, load, check and answer", platform=True)
     add("status", cmd_status, "show recent runs and the quarantine", platform=True)
@@ -181,7 +262,14 @@ def main(argv: list[str] | None = None) -> int:
     compare.add_argument("right")
 
     args = parser.parse_args(argv)
-    return args.handler(args)
+    try:
+        return args.handler(args)
+    except (AlreadyRunning, Busy) as error:
+        log.error("%s", error)
+        return BUSY
+    except Exception as error:
+        log.error("%s: %s", type(error).__name__, error, exc_info=bool(os.environ.get("MEDALLION_DEBUG")))
+        return ERROR
 
 
 if __name__ == "__main__":

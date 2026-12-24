@@ -1,7 +1,7 @@
 [project]
 name = "portable-medallion-lakehouse-cdc"
 version = "0.1.0"
-description = "One medallion lakehouse design: CDC from Postgres, quarantine, SCD2 and 40 data tests, portable across warehouses."
+description = "One medallion lakehouse design: CDC from Postgres, quarantine, SCD2 and 51 data tests, portable across warehouses."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -37,6 +37,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/medallion"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"sql" = "medallion/_files/sql"
+"contracts" = "medallion/_files/contracts"
+"tests/data" = "medallion/_files/tests/data"
+"tests/fixtures" = "medallion/_files/tests/fixtures"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
