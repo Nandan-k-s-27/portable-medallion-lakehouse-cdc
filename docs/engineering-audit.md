@@ -57,21 +57,19 @@ not on Snowflake; the Snowflake stage is never cleaned.
 | Check | Original | Now |
 |---|---|---|
 | Unit tests, DuckDB | 73 pass | 240 pass |
-| Unit tests, emulated Snowflake | 34 pass | 57 pass, 37 skipped because they test shared code |
+| Unit tests, emulated Snowflake | 34 pass | 62 pass, 54 skipped because they test shared code |
 | Integration tests, Postgres 18 and S3 look-alike | pass in CI | 20 pass |
-| README commands, with the partner drill, replay and rebuild | pass in CI | pass, run by hand on the Compose stack |
+| README commands, with the partner drill, replay and rebuild | pass in CI | pass; the partner drill was run by hand, the rest also in CI |
 | Container against the Compose stack | did not exist | 4 batches, 51 of 51 data tests |
 | Wheel outside the repository | did not work | loads its contracts, SQL and tests |
 
-The unit tests were run in parts, because the laptop was short of memory. After the last change, which
-touched only the extractor, the extractor, integration, README and container runs were repeated; the others
-were not.
+These are the results of CI on Linux for commit `6825495`, the first run of this code there. Before that the
+tests were run in parts on a Windows laptop, where the emulated Snowflake run left out `test_settings.py`.
 
 ## What was not tested
 
 - Snowflake itself: cost, speed, rights, rounding of very large numbers, masking.
 - AWS S3. Only SeaweedFS was used. Creating a bucket outside `us-east-1` is expected to fail; create it yourself.
-- This branch on Linux in CI, until it is pushed. The container did run on Linux.
 - Volumes above the small profile, and long operation on a schedule.
 - `05_roles.sh` on a managed database without a superuser.
 
