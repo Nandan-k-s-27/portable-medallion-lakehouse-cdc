@@ -8,9 +8,9 @@ import json
 import re
 from pathlib import Path
 
-from .config import DATA, env
+from .config import DATA, env, optional
 
-BATCH_ID = re.compile(r"^b\d{6}$")
+BATCH_ID = re.compile(r"b[0-9]{6}")
 
 
 def batch_id(number: int) -> str:
@@ -33,7 +33,7 @@ class Landing:
     def batches(self) -> list[str]:
         """Published batches, oldest first."""
         found = (k.split("/")[1] for k in self.keys("batches/") if k.endswith("/manifest.json"))
-        return sorted(b for b in found if BATCH_ID.match(b))
+        return sorted(b for b in found if BATCH_ID.fullmatch(b))
 
     def manifest(self, batch: str) -> dict:
         return json.loads(self.get(f"batches/{batch}/manifest.json"))
@@ -73,25 +73,39 @@ class LocalLanding(Landing):
 
 
 class S3Landing(Landing):
-    def __init__(self, bucket: str):
+    def __init__(self, bucket: str, create: bool | None = None):
+        """Without S3_ENDPOINT this is AWS; without keys, boto3 finds the role or profile by itself."""
         import boto3
         from botocore.config import Config
         from botocore.exceptions import ClientError
 
+        endpoint, key, secret = (optional(n) for n in ("S3_ENDPOINT", "S3_ACCESS_KEY", "S3_SECRET_KEY"))
+        if bool(key) != bool(secret):
+            raise SystemExit("Set both S3_ACCESS_KEY and S3_SECRET_KEY, or neither.")
+        if create is None:
+            create = env("S3_CREATE_BUCKET", "false").lower() == "true"
         self.bucket = bucket
         self.s3 = boto3.client(
             "s3",
-            endpoint_url=env("S3_ENDPOINT"),
-            aws_access_key_id=env("S3_ACCESS_KEY"),
-            aws_secret_access_key=env("S3_SECRET_KEY"),
-            region_name="us-east-1",
-            config=Config(s3={"addressing_style": "path"}, retries={"max_attempts": 5, "mode": "standard"}),
+            endpoint_url=endpoint,
+            aws_access_key_id=key,
+            aws_secret_access_key=secret,
+            region_name=optional("S3_REGION") or ("us-east-1" if endpoint else None),
+            config=Config(
+                s3={"addressing_style": "path" if endpoint else "auto"},
+                retries={"max_attempts": 5, "mode": "standard"},
+            ),
         )
         try:
             self.s3.head_bucket(Bucket=bucket)
         except ClientError as error:
             if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                 raise
+            if not create:  # a mistyped name would look like an empty landing zone and start from zero
+                raise SystemExit(
+                    f"The bucket {bucket!r} does not exist. Check S3_BUCKET, or set S3_CREATE_BUCKET=true"
+                    " to have it created, which is meant for the local stack."
+                ) from error
             self.s3.create_bucket(Bucket=bucket)
 
     def put(self, key: str, data: bytes) -> None:
@@ -110,7 +124,11 @@ class S3Landing(Landing):
 
 def open_landing() -> Landing:
     kind = env("LANDING", "s3")
-    return S3Landing(env("S3_BUCKET")) if kind == "s3" else LocalLanding(DATA / "landing")
+    if kind == "s3":
+        return S3Landing(env("S3_BUCKET"))
+    if kind == "local":
+        return LocalLanding(DATA / "landing")
+    raise SystemExit(f"LANDING is {kind!r}. It can be 's3' or 'local'.")
 
 
 def _sha256(data: bytes) -> str:

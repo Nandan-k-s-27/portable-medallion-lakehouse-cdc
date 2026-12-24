@@ -9,6 +9,7 @@ services:
       POSTGRES_USER: ${PGUSER}
       POSTGRES_PASSWORD: ${PGPASSWORD}
       PARTNER_DB_PASSWORD: ${PARTNER_DB_PASSWORD}
+      EXTRACTOR_DB_PASSWORD: ${EXTRACTOR_DB_PASSWORD:-}
       TZ: UTC
     command: ["postgres", "-c", "max_wal_size=2GB", "-c", "shared_buffers=256MB"]
     ports: ["127.0.0.1:${PGPORT}:5432"]
@@ -42,7 +43,10 @@ services:
   partner-api:
     build: ./source/partner_api
     environment:
-      DATABASE_URL: postgresql://partner_api:${PARTNER_DB_PASSWORD}@postgres:5432/${PGDATABASE}
+      PGHOST: postgres
+      PGDATABASE: ${PGDATABASE}
+      PGUSER: partner_api
+      PGPASSWORD: ${PARTNER_DB_PASSWORD}
       DRIFT_MODE: ${DRIFT_MODE:-none}
     ports: ["127.0.0.1:${PARTNER_PORT}:8000"]
     depends_on:
@@ -53,7 +57,32 @@ services:
       timeout: 4s
       retries: 60
     mem_limit: 256m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  # The pipeline as it would be deployed. Not started by `up`:
+  #   docker compose run --rm --build pipeline run
+  pipeline:
+    build: .
+    profiles: [pipeline]
+    env_file: .env
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      S3_ENDPOINT: http://seaweedfs:8333
+      PARTNER_URL: http://partner-api:8000
+      MEDALLION_DATA: /data
+    volumes: ["lakehouse:/data"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      seaweedfs: { condition: service_healthy }
+      partner-api: { condition: service_healthy }
+    mem_limit: 3g
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   pgdata:
   seaweed:
+  lakehouse:

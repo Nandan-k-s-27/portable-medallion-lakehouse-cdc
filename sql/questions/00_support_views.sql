@@ -34,9 +34,9 @@ CREATE OR REPLACE VIEW gold.sales AS
 SELECT
   f.order_item_id, f.order_id, f.customer_sk, f.customer_id, f.product_id, f.order_ts, f.order_date,
   CAST(DATE_TRUNC('month', f.order_date) AS DATE) AS order_month, f.quantity, f.returned_quantity,
-  CAST(ROUND(f.net_amount * x.to_inr, 2) AS DECIMAL(18, 2)) AS net_inr,
-  CAST(ROUND(f.net_amount * x.to_usd, 2) AS DECIMAL(18, 2)) AS net_usd,
-  CAST(ROUND(f.margin_amount * x.to_inr, 2) AS DECIMAL(18, 2)) AS margin_inr
+  CAST(ROUND(f.net_amount * x.to_inr, 2) AS DECIMAL(38, 2)) AS net_inr,
+  CAST(ROUND(f.net_amount * x.to_usd, 2) AS DECIMAL(38, 2)) AS net_usd,
+  CAST(ROUND(f.margin_amount * x.to_inr, 2) AS DECIMAL(38, 2)) AS margin_inr
 FROM gold.fact_sales AS f
 INNER JOIN gold.fx_daily AS x ON f.order_date = x.date_day AND f.currency = x.currency
 WHERE f.order_status <> 'cancelled';

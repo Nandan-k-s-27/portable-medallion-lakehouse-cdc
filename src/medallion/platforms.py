@@ -9,9 +9,14 @@ from .sqlgen import DUCKDB, SNOWFLAKE, Dialect
 SCHEMAS = ["bronze", "silver", "gold", "quarantine", "work", "ops"]
 
 
+class Busy(RuntimeError):
+    """Another process is using the lakehouse."""
+
+
 class Platform:
     name: str
     dialect: Dialect
+    transactional_ddl = False  # True if DROP TABLE can be rolled back
 
     def execute(self, sql: str) -> list[tuple]:
         raise NotImplementedError
@@ -26,6 +31,12 @@ class Platform:
 
     def close(self) -> None:
         raise NotImplementedError
+
+    def __enter__(self) -> "Platform":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def script(self, path: Path, **params: str) -> None:
         for statement in split_sql(path.read_text(encoding="utf-8")):
@@ -61,15 +72,24 @@ class DuckDBPlatform(Platform):
     """The local reference build. Runs the same SQL as Snowflake, at no cost."""
 
     name, dialect = "duckdb", DUCKDB
+    transactional_ddl = True
 
-    def __init__(self, path: str | Path | None = None):
+    def __init__(self, path: str | Path | None = None, read_only: bool = False):
         import duckdb
 
         target = str(path or DATA / "lakehouse.duckdb")
+        if read_only and not Path(target).exists():
+            raise SystemExit("Nothing is loaded yet. Run `medallion run` first.")
         if target != ":memory:":
             Path(target).parent.mkdir(parents=True, exist_ok=True)
-        self.connection = duckdb.connect(target)
+        try:
+            self.connection = duckdb.connect(target, read_only=read_only)
+        except duckdb.IOException as error:  # one writer, or any number of readers
+            if "Could not set lock" in str(error) or "used by another process" in str(error):
+                raise Busy(f"{target} is in use by another process. Is a load running?") from error
+            raise
         self.connection.execute("SET memory_limit = '2GB'")
+        self.connection.execute("SET TimeZone = 'UTC'")  # or a time without a zone means the machine's own
 
     def execute(self, sql: str) -> list[tuple]:
         return self.connection.execute(sql).fetchall()
@@ -158,9 +178,9 @@ def _quote(path: Path) -> str:
     return path.as_posix().replace("'", "''")
 
 
-def open_platform(name: str) -> Platform:
+def open_platform(name: str, read_only: bool = False) -> Platform:
     if name == "duckdb":
-        return DuckDBPlatform()
+        return DuckDBPlatform(read_only=read_only)
     if name == "snowflake":
         return SnowflakePlatform()
     raise SystemExit(f"Unknown platform {name!r}. Built so far: duckdb, snowflake.")

@@ -39,6 +39,21 @@ jobs:
       - run: uv sync --locked
       - run: uv run pytest tests/unit -q -n auto -k "${{ matrix.select }}"
 
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { enable-cache: true }
+      - name: The wheel works outside the repository, on the oldest supported Python
+        run: |
+          uv build --wheel -o /tmp/dist
+          cd "$(mktemp -d)"
+          uv venv --python 3.12 && uv pip install /tmp/dist/*.whl
+          LANDING=local .venv/bin/medallion load
+          .venv/bin/medallion status
+
   integration:
     needs: lint
     runs-on: ubuntu-latest
@@ -49,12 +64,21 @@ jobs:
         with: { enable-cache: true }
       - run: cp .env.example .env && docker compose up -d --build --wait
       - run: uv sync --locked
-      - run: uv run pytest tests/integration -q -n 2
+      - run: uv run pytest tests/integration -q
       - name: The commands in the README
+        env: { FX_SOURCE: fixture }
         run: |
           uv run medallion seed --profile tiny
           uv run medallion run
           uv run medallion simulate --days 2
           uv run medallion run
+          uv run medallion load --replay b000001
+          uv run medallion load --rebuild
+          uv run medallion status
+          uv run medallion check
+      - name: The same as a container
+        run: |
+          sed -i 's/^FX_SOURCE=.*/FX_SOURCE=fixture/' .env
+          docker compose run --rm --build pipeline run
       - if: failure()
         run: docker compose logs --tail 100

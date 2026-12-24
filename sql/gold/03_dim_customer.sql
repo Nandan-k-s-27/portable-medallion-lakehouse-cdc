@@ -17,7 +17,7 @@ WITH changes AS (
       PARTITION BY c.customer_id ORDER BY c.sequence_no
       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
     ) AS changed_at,
-    MD5(CONCAT_WS('|', c.full_name, c.city, c.segment, CASE WHEN c.is_deleted THEN 'D' ELSE '' END)) AS hash_diff
+    MD5(CONCAT_WS(CHR(31), c.full_name, c.city, c.segment, CASE WHEN c.is_deleted THEN 'D' ELSE '' END)) AS hash_diff
   FROM (
     SELECT
       customer_id, COALESCE(full_name, '~') AS full_name, COALESCE(city, '~') AS city,

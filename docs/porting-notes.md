@@ -12,7 +12,7 @@ Written while building. Snowflake entries come from its documentation and the `f
 | Text with an offset to UTC | `TRY_CAST(x AS TIMESTAMPTZ) AT TIME ZONE 'UTC'` | `CONVERT_TIMEZONE('UTC', TRY_CAST(x AS TIMESTAMP_TZ))::TIMESTAMP_NTZ` |
 | Load a file | `read_parquet`, `read_json` | `PUT`, then `COPY INTO` |
 
-Everything else is one shared text: the merge, SCD2, the fact table, five answers and 40 tests.
+Everything else is one shared text: the merge, SCD2, the fact table, five answers and 51 tests.
 
 ## Traps
 

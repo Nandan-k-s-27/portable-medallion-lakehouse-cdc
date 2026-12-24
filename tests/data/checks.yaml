@@ -1,5 +1,9 @@
 # One definition, every platform. Each query returns the rows that break the rule; none means pass.
 # A row still waiting in quarantine explains a missing parent, so relationship tests allow for it.
+#
+# `severity` says what a failure means. gate (the default): the numbers may be wrong, so `medallion run`
+# writes no answers. alert: the answers are right but old or incomplete; they are written and the exit
+# code says so. warn: worth a look, and it happens on healthy days too.
 
 keys:
   - name: customer_changes_unique
@@ -67,11 +71,16 @@ relationships:
       LEFT JOIN silver.orders AS p ON i.order_id = p.order_id AND NOT p.is_deleted
       LEFT JOIN quarantine.rejected_rows AS q
         ON q.source_table = 'orders' AND q.resolved_at IS NULL AND q.key_value = CAST(i.order_id AS VARCHAR)
-      WHERE NOT i.is_deleted AND p.order_id IS NULL AND q.reject_id IS NULL
-  - name: items_to_products
+      LEFT JOIN quarantine.rejected_rows AS w  -- a newer change of the line itself is waiting
+        ON w.source_table = 'order_items' AND w.resolved_at IS NULL AND w.key_value = CAST(i.order_item_id AS VARCHAR)
+      -- While source transactions are open, a line can land one batch before its order.
+      INNER JOIN ops.batches AS b ON b.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND b.totals_consistent
+      WHERE NOT i.is_deleted AND p.order_id IS NULL AND q.reject_id IS NULL AND w.reject_id IS NULL
+  - name: items_to_products  # nothing in the shop forbids it, and Gold has the unknown product for it
+    severity: warn
     sql: |
       SELECT i.order_item_id FROM silver.order_items AS i
-      LEFT JOIN silver.products AS p ON i.product_id = p.product_id AND NOT p.is_deleted
+      LEFT JOIN silver.products AS p ON i.product_id = p.product_id  -- a deleted product keeps its sales
       LEFT JOIN quarantine.rejected_rows AS q
         ON q.source_table = 'products' AND q.resolved_at IS NULL AND q.key_value = CAST(i.product_id AS VARCHAR)
       WHERE NOT i.is_deleted AND p.product_id IS NULL AND q.reject_id IS NULL
@@ -164,7 +173,10 @@ reconciliation:
         WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND metric = 'daily_amount'
       ) AS s
       FULL OUTER JOIN (
-        SELECT CAST(CAST(order_ts AS DATE) AS VARCHAR) AS grain, SUM(COALESCE(amount, 0)) AS value
+        SELECT
+          CASE WHEN order_ts >= TIMESTAMP '2010-01-01 00:00:00' AND order_ts < TIMESTAMP '2100-01-01 00:00:00'
+            THEN CAST(CAST(order_ts AS DATE) AS VARCHAR) ELSE 'other' END AS grain,
+          SUM(COALESCE(amount, 0)) AS value
         FROM ops.current_orders GROUP BY 1
       ) AS l ON s.grain = l.grain
       WHERE s.grain IS NULL OR l.grain IS NULL OR s.value <> l.value
@@ -176,28 +188,135 @@ reconciliation:
           SELECT COALESCE(SUM((order_item_id % 1000003) * (order_item_id % 1000003)), 0) FROM ops.current_order_items
         )
 
+  - name: item_value
+    sql: |
+      SELECT t.value FROM ops.source_totals AS t
+      WHERE t.batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND t.metric = 'item_value'
+        AND t.value <> (
+          SELECT COALESCE(SUM(CAST(quantity AS DECIMAL(38, 0)) * unit_price), 0) FROM ops.current_order_items
+        )
+  - name: orders_by_status
+    sql: |
+      WITH source AS (
+        SELECT grain, value FROM ops.source_totals
+        WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND metric = 'orders_by_status'
+      ),
+      lake AS (
+        SELECT CASE WHEN status IN ('placed', 'delivered', 'cancelled') THEN status ELSE 'other' END AS grain,
+          COUNT(*) AS value
+        FROM ops.current_orders WHERE EXISTS (SELECT 1 FROM source) GROUP BY 1
+      )
+      SELECT COALESCE(s.grain, l.grain) AS status
+      FROM source AS s FULL OUTER JOIN lake AS l ON s.grain = l.grain
+      WHERE s.grain IS NULL OR l.grain IS NULL OR s.value <> l.value
+
+# Reconciliation ends at Silver. These follow the rows into Gold, where the answers come from.
+gold:
+  - name: fact_matches_silver
+    sql: |
+      WITH returned AS (
+        SELECT order_item_id, SUM(quantity) AS quantity FROM silver.returns WHERE NOT is_deleted GROUP BY order_item_id
+      ),
+      expected AS (
+        SELECT i.order_item_id, i.order_id, o.customer_id, o.order_ts, o.status, o.currency, i.unit_price, i.unit_cost,
+          CAST(i.quantity AS DECIMAL(38, 0)) AS quantity,
+          CAST(LEAST(COALESCE(r.quantity, 0), i.quantity) AS DECIMAL(38, 0)) AS returned_quantity
+        FROM silver.orders AS o
+        INNER JOIN silver.order_items AS i ON o.order_id = i.order_id
+        LEFT JOIN returned AS r ON i.order_item_id = r.order_item_id
+        WHERE NOT o.is_deleted AND NOT i.is_deleted
+      )
+      SELECT COALESCE(e.order_item_id, f.order_item_id) AS order_item_id
+      FROM expected AS e FULL OUTER JOIN gold.fact_sales AS f ON e.order_item_id = f.order_item_id
+      WHERE e.order_item_id IS NULL OR f.order_item_id IS NULL
+        OR e.order_id IS DISTINCT FROM f.order_id OR e.customer_id IS DISTINCT FROM f.customer_id
+        OR e.order_ts IS DISTINCT FROM f.order_ts OR e.status IS DISTINCT FROM f.order_status
+        OR e.currency IS DISTINCT FROM f.currency OR e.quantity IS DISTINCT FROM f.quantity
+        OR e.returned_quantity IS DISTINCT FROM f.returned_quantity
+        OR e.quantity * e.unit_price IS DISTINCT FROM f.gross_amount
+        OR (e.quantity - e.returned_quantity) * e.unit_price IS DISTINCT FROM f.net_amount
+        OR (e.quantity - e.returned_quantity) * (e.unit_price - e.unit_cost) IS DISTINCT FROM f.margin_amount
+  - name: dim_product_matches_silver
+    sql: |
+      SELECT COALESCE(s.product_id, d.product_id) AS product_id
+      FROM silver.products AS s
+      FULL OUTER JOIN (SELECT * FROM gold.dim_product WHERE product_id <> -1) AS d ON s.product_id = d.product_id
+      WHERE s.product_id IS NULL OR d.product_id IS NULL
+        OR s.sku IS DISTINCT FROM d.sku OR s.name IS DISTINCT FROM d.name
+        OR s.category IS DISTINCT FROM d.category OR s.list_price IS DISTINCT FROM d.list_price
+        OR s.is_active IS DISTINCT FROM d.is_active OR s.is_deleted IS DISTINCT FROM d.is_deleted
+  - name: current_customer_matches_silver
+    sql: |
+      WITH newest AS (
+        SELECT customer_id, full_name, city, segment, is_deleted FROM silver.customer_changes
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY sequence_no DESC) = 1
+      )
+      SELECT COALESCE(s.customer_id, d.customer_id) AS customer_id
+      FROM newest AS s
+      FULL OUTER JOIN (SELECT * FROM gold.dim_customer WHERE is_current AND customer_id <> -1) AS d
+        ON s.customer_id = d.customer_id
+      WHERE s.customer_id IS NULL OR d.customer_id IS NULL
+        OR COALESCE(s.full_name, '~') IS DISTINCT FROM d.full_name OR COALESCE(s.city, '~') IS DISTINCT FROM d.city
+        OR COALESCE(s.segment, '~') IS DISTINCT FROM d.segment OR s.is_deleted IS DISTINCT FROM d.is_deleted
+
 freshness:
   - name: shop_extracted_within_26_hours
+    severity: alert
     sql: |
       SELECT 1 AS bad
       FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'shop' AND status = 'ok') AS s
       WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
   - name: partner_extracted_within_26_hours
+    severity: alert
     sql: |
       SELECT 1 AS bad
       FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'partner' AND status = 'ok') AS s
       WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
   - name: fx_extracted_within_26_hours
+    severity: alert
     sql: |
       SELECT 1 AS bad
       FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batch_sources WHERE source = 'fx' AND status = 'ok') AS s
       WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '26 hours'
-  - name: daily_volume_in_normal_band
+  - name: shop_changes_not_held_back  # extraction runs, but an open source transaction hides new changes
+    severity: alert
+    sql: |
+      SELECT value FROM ops.source_totals
+      WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches) AND metric = 'held_back_hours' AND value > 12
+  - name: orders_priced_with_recent_rates
+    severity: alert
+    sql: |
+      SELECT o.newest
+      FROM (SELECT MAX(order_date) AS newest FROM gold.fact_sales) AS o
+      CROSS JOIN (SELECT MAX(rate_date) AS newest FROM silver.fx_rates WHERE NOT is_deleted) AS r
+      WHERE o.newest > COALESCE(r.newest, DATE '1900-01-01') + 10
+
+  - name: reconciled_in_the_last_7_days  # a source that is never at rest skips reconciliation every time
+    severity: warn
+    sql: |
+      SELECT 1 AS bad
+      FROM (SELECT MAX(extracted_at) AS last_ok FROM ops.batches WHERE totals_consistent) AS s
+      WHERE COALESCE(last_ok, TIMESTAMP '1900-01-01 00:00:00') < CAST(:as_of AS TIMESTAMP) - INTERVAL '7 days'
+
+  - name: rebuild_finished  # until its last batch is back, Gold holds part of the history
+    sql: |
+      SELECT r.batch_id
+      FROM (
+        SELECT batch_id FROM ops.run_log WHERE pipeline = 'rebuild' AND status = 'started'
+        QUALIFY ROW_NUMBER() OVER (ORDER BY started_at DESC) = 1
+      ) AS r
+      WHERE r.batch_id > (SELECT MAX(batch_id) FROM ops.batches)
+
+volume:
+  - name: daily_volume_in_normal_band  # finished days only: this morning's orders are not a bad day
+    severity: warn
     sql: |
       WITH daily AS (
         SELECT CAST(order_ts AS DATE) AS order_day, COUNT(*) AS orders,
           ROW_NUMBER() OVER (ORDER BY CAST(order_ts AS DATE) DESC) AS age
-        FROM silver.orders WHERE NOT is_deleted GROUP BY 1
+        FROM silver.orders
+        WHERE NOT is_deleted AND CAST(order_ts AS DATE) < (SELECT CAST(MAX(extracted_at) AS DATE) FROM ops.batches)
+        GROUP BY 1
       ),
       normal AS (
         SELECT MEDIAN(orders) AS typical FROM daily WHERE age BETWEEN 2 AND 29
@@ -205,7 +324,22 @@ freshness:
       SELECT d.order_day FROM daily AS d CROSS JOIN normal AS n
       WHERE d.age = 1 AND (d.orders < 0.3 * n.typical OR d.orders > 3 * n.typical)
 
+  - name: returns_have_an_order_line  # a return may arrive before its sale, but not stay alone
+    severity: warn
+    sql: |
+      SELECT r.return_id FROM silver.returns AS r
+      LEFT JOIN silver.order_items AS i ON r.order_item_id = i.order_item_id
+      LEFT JOIN quarantine.rejected_rows AS q
+        ON q.source_table = 'order_items' AND q.resolved_at IS NULL AND q.key_value = CAST(r.order_item_id AS VARCHAR)
+      WHERE NOT r.is_deleted AND i.order_item_id IS NULL AND q.reject_id IS NULL
+
 quarantine:
+  - name: no_table_mostly_rejected  # a partner changed its API; until it is mapped, its rows are missing
+    severity: alert
+    sql: |
+      SELECT table_name FROM ops.batch_tables
+      WHERE batch_id = (SELECT MAX(batch_id) FROM ops.batches)
+        AND new_rows >= 5 AND new_rejected > 0.5 * new_rows
   - name: every_reject_names_a_rule
     sql: |
       SELECT reject_id FROM quarantine.rejected_rows

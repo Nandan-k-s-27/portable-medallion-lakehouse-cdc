@@ -10,3 +10,6 @@ dist/
 *.duckdb.wal
 *.p8
 *.pem
+.env.*
+!.env.example
+*.key

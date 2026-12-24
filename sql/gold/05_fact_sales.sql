@@ -1,8 +1,15 @@
 -- One row per order line. An order is rebuilt when anything it is made of changed: the order, a
--- line, a return, its customer's history, or a product that was missing before.
+-- line, a return, its customer's history, or a product that was missing before. Returns are found by
+-- comparing with Silver, because one can move to another line and the line it left must change too.
 DELETE FROM work.touched_orders;
 
 INSERT INTO work.touched_orders
+WITH returned AS (
+  SELECT order_item_id, SUM(quantity) AS quantity
+  FROM silver.returns
+  WHERE NOT is_deleted
+  GROUP BY order_item_id
+)
 SELECT order_id FROM work.staged_orders WHERE failed_rules = ''
 UNION
 SELECT order_id FROM work.staged_order_items WHERE failed_rules = ''
@@ -12,10 +19,10 @@ FROM gold.fact_sales AS f
 INNER JOIN work.staged_order_items AS s ON f.order_item_id = s.order_item_id
 WHERE s.failed_rules = ''
 UNION
-SELECT i.order_id
-FROM silver.order_items AS i
-INNER JOIN work.staged_returns AS r ON i.order_item_id = r.order_item_id
-WHERE r.failed_rules = ''
+SELECT f.order_id
+FROM gold.fact_sales AS f
+LEFT JOIN returned AS r ON f.order_item_id = r.order_item_id
+WHERE f.returned_quantity <> LEAST(COALESCE(r.quantity, 0), f.quantity)
 UNION
 SELECT o.order_id
 FROM silver.orders AS o
@@ -53,9 +60,11 @@ SELECT
   COALESCE(c.customer_sk, 'unknown'), l.customer_id, COALESCE(p.product_id, -1),
   l.order_ts, CAST(l.order_ts AS DATE), l.status, l.currency,
   l.quantity, l.returned_quantity, l.unit_price, l.unit_cost,
-  l.quantity * l.unit_price,
-  (l.quantity - l.returned_quantity) * l.unit_price,
-  (l.quantity - l.returned_quantity) * (l.unit_price - l.unit_cost)
+  -- the widest type inside the multiplication: DECIMAL(18) overflows there, and one absurd line would
+  -- stop its batch and every later one
+  CAST(l.quantity AS DECIMAL(38, 0)) * l.unit_price,
+  CAST(l.quantity - l.returned_quantity AS DECIMAL(38, 0)) * l.unit_price,
+  CAST(l.quantity - l.returned_quantity AS DECIMAL(38, 0)) * (l.unit_price - l.unit_cost)
 FROM lines AS l
 LEFT JOIN gold.dim_customer AS c
   ON l.customer_id = c.customer_id AND l.order_ts >= c.valid_from AND l.order_ts < c.valid_to

@@ -1,5 +1,5 @@
-# From the partner API. If the partner renames a column, rows go to quarantine; add the new name
-# under `aliases` and run `medallion load --replay <batch>` to recover them from Bronze.
+# From the partner API. If the partner renames a column, rows go to quarantine; add the new name to
+# the list under `aliases` and run `medallion load --replay <batch>` to recover them.
 table: returns
 source: partner
 format: jsonl

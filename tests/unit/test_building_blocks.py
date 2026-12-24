@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 
 import pytest
 import sqlglot
@@ -9,6 +10,8 @@ from medallion.config import ROOT
 from medallion.contracts import load_contracts, parse
 from medallion.landing import LocalLanding
 from medallion.platforms import SnowflakePlatform, bind, split_sql
+
+from .conftest import returned
 
 RETURNS = yaml.safe_load((ROOT / "contracts/returns.yaml").read_text(encoding="utf-8"))
 
@@ -21,6 +24,31 @@ RETURNS = yaml.safe_load((ROOT / "contracts/returns.yaml").read_text(encoding="u
         lambda c: c["rules"].append({"id": "R99", "column": "nope", "check": "required"}),
         lambda c: c["rules"].append({"id": "R99", "column": "quantity", "check": "looks_fine"}),
         lambda c: c["rules"].append(dict(c["rules"][0])),
+        lambda c: c["columns"]["quantity"].update(aliases="qty"),  # would become q, t and y
+        lambda c: c["columns"]["quantity"].update(alias=["qty"]),
+        lambda c: c["columns"]["quantity"].update(aliases=['q"ty']),
+        lambda c: c["columns"]["quantity"].update(type="intger"),
+        lambda c: c["columns"].update({"Order Id": {"type": "bigint"}}),
+        lambda c: c.update(format="csv"),
+        lambda c: c.update(source="partnr"),
+        lambda c: c.update(reconcile=["nope"]),
+        lambda c: c.update(ruls=[]),
+        lambda c: c.pop("key"),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "reason", "check": "in", "value": "size"}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "quantity", "check": "min"}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "quantity", "check": "max", "value": "9"}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "returned_at", "check": "not_before", "value": "soon"}),
+        lambda c: c["rules"].append({"id": "it's", "column": "quantity", "check": "required"}),
+        # these used to pass, and broke the first load after a rebuild had dropped everything
+        lambda c: c["rules"].append({"id": "R99_x", "column": "reason", "check": "min", "value": 1}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "reason", "check": "not_before", "value": "2020-01-01"}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "quantity", "check": "not_after_change"}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "quantity", "check": "in", "value": ["one"]}),
+        lambda c: c["rules"].append({"id": "R99_x", "column": "reason", "check": "in", "value": [1]}),
+        lambda c: c["columns"].update(order={"type": "bigint"}),
+        lambda c: c["columns"].update(minus={"type": "bigint"}),
+        lambda c: c["columns"].update(payload={"type": "varchar"}),
+        lambda c: c.update(table="order_items"),  # without the totals that are compared with the source
     ],
 )
 def test_a_contract_with_a_mistake_is_refused(change):
@@ -28,6 +56,17 @@ def test_a_contract_with_a_mistake_is_refused(change):
     change(broken)
     with pytest.raises(ValueError):
         parse(broken)
+
+
+@pytest.mark.parametrize("alias", ["return.qty", "return-qty", "return qty", "Menge"])
+def test_a_partner_may_call_a_field_anything(lake, alias):
+    quantity = replace(lake.contracts["returns"].columns["quantity"], aliases=(alias,))
+    returns = lake.contracts["returns"]
+    contracts = {**lake.contracts, "returns": replace(returns, columns={**returns.columns, "quantity": quantity})}
+    payload = returned(1)
+    payload[alias] = payload.pop("quantity")
+    lake.load(lake.land(("returns", "U", "2025-04-01 00:00:00", payload)), contracts=contracts)
+    assert lake.rows("SELECT quantity FROM silver.returns") == [(1,)]
 
 
 def test_bind_quotes_values_leaves_casts_alone_and_refuses_injection():

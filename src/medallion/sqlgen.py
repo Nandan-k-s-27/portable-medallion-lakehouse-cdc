@@ -14,7 +14,7 @@ class Dialect:
 
     def field(self, name: str) -> str:
         """A payload field as text. Missing and JSON null both give SQL NULL."""
-        return f"payload:{name}::VARCHAR" if self.name == "snowflake" else f"(payload ->> '$.{name}')"
+        return f'payload:"{name}"::VARCHAR' if self.name == "snowflake" else f"(payload ->> '$.\"{name}\"')"
 
     def cast(self, text: str, sql_type: str) -> str:
         if sql_type == "varchar":
@@ -23,7 +23,19 @@ class Dialect:
             if self.name == "snowflake":
                 return f"CONVERT_TIMEZONE('UTC', TRY_CAST({text} AS TIMESTAMP_TZ))::TIMESTAMP_NTZ"
             return f"(TRY_CAST({text} AS TIMESTAMPTZ) AT TIME ZONE 'UTC')"
+        if sql_type in ("bigint", "integer"):
+            # A plain cast rounds: a quantity of 1.5 would become 2, and an id of 10.5 the wrong row.
+            whole = f"TRY_CAST({text} AS BIGINT)"
+            fits = f"TRY_CAST({text} AS DECIMAL(38, 6)) = {whole}"
+            limit = 2**31 if sql_type == "integer" else 2**63  # Snowflake's BIGINT holds more than Postgres' does
+            fits += f" AND {whole} BETWEEN {-limit} AND {limit - 1}"
+            return f"CAST(CASE WHEN {fits} THEN {whole} END AS {sql_type.upper()})"
         return f"TRY_CAST({text} AS {sql_type.upper()})"
+
+    def text(self, value: str) -> str:
+        """A string literal. Snowflake also reads backslashes as escapes."""
+        value = value.replace("\\", "\\\\") if self.name == "snowflake" else value
+        return "'" + value.replace("'", "''") + "'"
 
 
 DUCKDB = Dialect("duckdb", "JSON")
@@ -66,16 +78,25 @@ def ddl(contract: Contract, dialect: Dialect) -> list[str]:
 
 def rule_passes(rule: Rule, contract: Contract) -> str:
     """A condition that is TRUE for a good row. NULL counts as a failure; see `failed_rules`."""
+    column = contract.columns[rule.column]
+    mine = [r for r in contract.rules if r.column == rule.column]
     if rule.check == "required":
-        return f"raw_{rule.column} IS NOT NULL"
+        if len(mine) > 1:  # the other rule reports a value that is there but unusable
+            return f"raw_{rule.column} IS NOT NULL"
+        return f"TRIM({rule.column}) <> ''" if column.type == "varchar" else f"{rule.column} IS NOT NULL"
     if rule.check == "min":
         test = f"{rule.column} >= {literal(rule.value)}"
+    elif rule.check == "max":
+        test = f"{rule.column} <= {literal(rule.value)}"
+    elif rule.check == "not_before":
+        test = f"{rule.column} >= CAST('{rule.value}' AS TIMESTAMP)"
     elif rule.check == "in":
         test = f"{rule.column} IN ({', '.join(literal(v) for v in rule.value)})"
     else:  # not_after_change: judged against the change, not today, so a replay decides the same way
         test = f"{rule.column} <= changed_at + INTERVAL '1 day'"
-    reported_as_missing = any(r.check == "required" and r.column == rule.column for r in contract.rules)
-    return f"(raw_{rule.column} IS NULL OR {test})" if reported_as_missing else test
+    if any(r.check != "required" for r in mine[: mine.index(rule)]):  # an earlier rule reports NULL
+        return f"({rule.column} IS NULL OR {test})"
+    return f"(raw_{rule.column} IS NULL OR {test})" if any(r.check == "required" for r in mine) else test
 
 
 def failed_rules(contract: Contract) -> str:
@@ -93,6 +114,13 @@ def failed_rules(contract: Contract) -> str:
             passes = f"(op = 'D' OR {passes})"
         parts.append(f"CASE WHEN {passes} THEN '' ELSE '{rule.id} ' END")
     return "REPLACE(TRIM(" + "\n      || ".join(parts) + "), ' ', ',')"
+
+
+def reject_id(table: str, prefix: str = "") -> str:
+    return (
+        f"MD5('{table}|' || COALESCE(CAST({prefix}sequence_no AS VARCHAR), '') || '|'"
+        f" || CAST({prefix}payload AS VARCHAR))"
+    )
 
 
 def silver(contract: Contract, dialect: Dialect) -> list[str]:
@@ -127,7 +155,8 @@ SELECT
   {LINEAGE}
 FROM typed""",
         # Rejects are never deleted. A replay adds only what is new and the UPDATE below closes
-        # the ones that a later change or a fixed contract has made good.
+        # the ones that a later change or a fixed contract has made good. A reject is known by its
+        # change and content, not by its file: the partner's last events arrive again in every batch.
         f"""INSERT INTO quarantine.rejected_rows
   (reject_id, source_table, key_value, payload, failed_rules, sequence_no, op, _batch_id,
    _source_file, _source_row, rejected_at, resolved_at)
@@ -135,11 +164,16 @@ SELECT r.reject_id, '{table}', r.key_value, r.payload, r.failed_rules, r.sequenc
   r._source_file, r._source_row, :loaded_at, NULL
 FROM (
   SELECT s.*, {key_text(contract, "s.")} AS key_value,
-    MD5('{table}|' || s._source_file || '|' || CAST(s._source_row AS VARCHAR)) AS reject_id
+    {reject_id(table, "s.")} AS reject_id
   FROM work.staged_{table} AS s
   WHERE s.failed_rules <> ''
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY s.sequence_no, CAST(s.payload AS VARCHAR) ORDER BY s._source_file, s._source_row
+  ) = 1
 ) AS r
-LEFT JOIN quarantine.rejected_rows AS q ON q.reject_id = r.reject_id
+LEFT JOIN (
+  SELECT DISTINCT {reject_id(table)} AS reject_id FROM quarantine.rejected_rows WHERE source_table = '{table}'
+) AS q ON q.reject_id = r.reject_id
 WHERE q.reject_id IS NULL""",
         f"""MERGE INTO {target} AS t
 USING (
@@ -163,6 +197,15 @@ FROM (
 ) AS good
 WHERE rejected_rows.source_table = '{table}' AND rejected_rows.resolved_at IS NULL
   AND rejected_rows.key_value = good.key_value AND rejected_rows.sequence_no <= good.sequence_no""",
+        # A reject whose key could not be read has no key to be found by, so the row itself closes it.
+        f"""UPDATE quarantine.rejected_rows
+SET resolved_at = :loaded_at
+FROM (
+  SELECT DISTINCT {reject_id(table)} AS reject_id
+  FROM work.staged_{table} WHERE failed_rules = ''
+) AS good
+WHERE rejected_rows.source_table = '{table}' AND rejected_rows.resolved_at IS NULL
+  AND rejected_rows.reject_id = good.reject_id""",
     ]
 
 
@@ -190,4 +233,4 @@ FROM {accepted} AS s
 LEFT JOIN waiting AS w ON w.key_value = {key_text(contract, "s.")}
 WHERE NOT s.is_deleted AND w.key_value IS NULL
 UNION ALL
-SELECT {from_payload} FROM waiting"""
+SELECT {from_payload} FROM waiting WHERE op <> 'D'"""

@@ -1,3 +1,4 @@
+import json
 import uuid
 from dataclasses import replace
 
@@ -7,7 +8,7 @@ import pytest
 
 from medallion import extractor
 from medallion.checks import run_checks
-from medallion.config import pg_dsn
+from medallion.config import ROOT, env, extractor_dsn, optional, pg_dsn
 from medallion.contracts import load_contracts
 from medallion.landing import S3Landing
 from medallion.pipeline import pending
@@ -150,6 +151,66 @@ def test_a_partner_outage_does_not_stop_the_shop_and_catches_up_later(stack, mon
     assert recovered["sources"]["partner"]["rows"] == stack.source("SELECT count(*) FROM partner.returns")[0][0]
 
 
+def test_a_source_restored_to_an_earlier_moment_is_refused(stack):
+    """The restored database hands out change ids again. Silver would take the new changes for old ones."""
+    with psycopg.connect(stack.dsn) as source:
+        source.execute(CUSTOMER, (1,))
+        source.commit()
+        source.execute(CUSTOMER, (2,))
+    stack.extract()
+    with psycopg.connect(stack.dsn) as source:  # what a restore to just before customer 2 leaves behind
+        source.execute("DELETE FROM cdc.change_log WHERE change_id = 2")
+        source.execute("ALTER TABLE cdc.change_log ALTER COLUMN change_id RESTART WITH 2")
+    with pytest.raises(extractor.SourceReplaced, match="change 2"):
+        stack.extract()
+    with psycopg.connect(stack.dsn) as source:
+        source.execute(CUSTOMER, (3,))  # takes change id 2 again, with other content
+    with pytest.raises(extractor.SourceReplaced, match="change 2"):
+        stack.extract()
+    assert stack.landing.batches() == ["b000001"]
+
+
+def test_a_source_whose_transactions_start_again_is_refused(stack):
+    manifest = stack.extract()
+    manifest["next"]["low_tx"] = str(2**60)
+    stack.landing.put("batches/b000001/manifest.json", json.dumps(manifest).encode())
+    with pytest.raises(extractor.SourceReplaced, match="only at"):
+        stack.extract()
+
+
+def test_a_trimmed_change_log_is_not_mistaken_for_a_restored_one(stack):
+    with psycopg.connect(stack.dsn) as source:
+        source.execute(CUSTOMER, (1,))
+    stack.extract()
+    with psycopg.connect(stack.dsn) as source:
+        source.execute("DELETE FROM cdc.change_log")
+        source.execute(CUSTOMER, (2,))
+    assert stack.extract()["sources"]["shop"]["rows"] == 1
+
+
+def test_an_open_transaction_that_holds_changes_back_is_reported(stack):
+    with psycopg.connect(stack.dsn) as slow, psycopg.connect(stack.dsn, autocommit=True) as fast:
+        slow.execute(CUSTOMER, (1,))
+        fast.execute(CUSTOMER, (2,))
+        first, second = stack.extract(), stack.extract()
+        assert first["held_since"] is None and second["held_since"] == first["extracted_at"]
+        assert second["source_totals"]["metrics"][-1][0] == "held_back_hours"
+        slow.rollback()
+    assert stack.extract()["held_since"] is None
+
+
+def test_odd_dates_and_amounts_do_not_stop_the_extraction(stack):
+    order = "INSERT INTO shop.orders VALUES (%s, 1, %s, 'placed', 'INR', %s, now())"
+    with psycopg.connect(stack.dsn) as source:
+        for number, moment in enumerate(["infinity", "20255-01-01", "0044-03-15 BC", "2025-06-01"], 1):
+            source.execute(order, (number, moment, 5))
+        source.execute(order, (5, "2025-06-01", "NaN"))
+    manifest = stack.extract()
+    assert ["daily_amount", "2025-06-01", "5.00"] in manifest["source_totals"]["metrics"]
+    assert stack.load(manifest["batch_id"])["tables"]["orders"][0] == 5
+    assert [r.name for r in run_checks(stack.platform) if r.group == "reconciliation" and r.status != "pass"] == []
+
+
 def test_only_one_extractor_runs_at_a_time(stack):
     with psycopg.connect(stack.dsn, autocommit=True) as other:
         other.execute("SELECT pg_advisory_lock(%s)", (extractor.LOCK_ID,))
@@ -170,7 +231,7 @@ def test_the_change_log_orders_two_updates_in_one_transaction(stack):
 def test_the_same_batch_travels_through_the_s3_landing_zone(stack):
     stack.simulate(12, seed_first=True)
     bucket = f"test-{uuid.uuid4().hex[:12]}"
-    stack.landing = S3Landing(bucket)
+    stack.landing = S3Landing(bucket, create=True)
     try:
         manifest = stack.extract()
         assert pending(stack.platform, stack.landing) == ["b000001"]
@@ -183,13 +244,43 @@ def test_the_same_batch_travels_through_the_s3_landing_zone(stack):
         stack.landing.s3.delete_bucket(Bucket=bucket)
 
 
-def test_the_partner_role_cannot_read_the_shop():
-    dsn = pg_dsn()
-    from medallion.config import env
+def test_rows_older_than_the_change_log_can_be_backfilled(stack):
+    order = "INSERT INTO shop.orders VALUES (%s, 1, '2025-06-02', 'placed', 'INR', 5, now())"
+    with psycopg.connect(stack.dsn) as source:
+        source.execute("ALTER TABLE shop.customers DISABLE TRIGGER USER")
+        source.execute("ALTER TABLE shop.orders DISABLE TRIGGER USER")
+        source.execute(CUSTOMER, (1,))
+        source.execute(order, (1,))
+        source.execute("ALTER TABLE shop.customers ENABLE TRIGGER USER")
+        source.execute("ALTER TABLE shop.orders ENABLE TRIGGER USER")
+        source.execute(order, (2,))
+    script = (ROOT / "source/backfill_existing_rows.sql").read_text(encoding="utf-8")
+    with psycopg.connect(stack.dsn, autocommit=True) as source:
+        source.execute(script)
+        source.execute(script)
+    manifest = stack.extract()
+    assert manifest["sources"]["shop"]["rows"] == 3
+    stack.load(manifest["batch_id"])
+    assert [r.name for r in run_checks(stack.platform) if r.group == "reconciliation" and r.status != "pass"] == []
 
-    fields = dict(part.split("=", 1) for part in dsn.split())
-    fields |= {"user": "partner_api", "password": env("PARTNER_DB_PASSWORD")}
-    with psycopg.connect(**fields) as connection:
+
+def test_the_extractor_role_reads_the_shop_and_writes_nothing(monkeypatch):
+    if not optional("EXTRACTOR_DB_USER"):
+        pytest.skip("EXTRACTOR_DB_USER is not set in .env")
+    with psycopg.connect(extractor_dsn(), autocommit=True) as connection:
+        for table in ("shop.customers", "shop.order_items", "cdc.change_log"):
+            connection.execute(f"SELECT count(*) FROM {table}")
+        for statement in (
+            "DELETE FROM shop.orders",
+            "INSERT INTO cdc.change_log (table_name, op, row_data, changed_at) VALUES ('orders', 'I', '{}', now())",
+            "SELECT * FROM partner.returns",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                connection.execute(statement)
+
+
+def test_the_partner_role_cannot_read_the_shop():
+    with psycopg.connect(pg_dsn(), user="partner_api", password=env("PARTNER_DB_PASSWORD")) as connection:
         connection.execute("SELECT count(*) FROM partner.returns")
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             connection.execute("SELECT * FROM shop.customers")
