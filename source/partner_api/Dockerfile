@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.15-slim
 RUN pip install --no-cache-dir fastapi==0.168.4 uvicorn==0.58.0 "psycopg[binary]==3.3.10"
 COPY app.py /app/app.py
 WORKDIR /app
