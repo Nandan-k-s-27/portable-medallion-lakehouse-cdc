@@ -1,6 +1,6 @@
 # The pipeline as one image: `docker build -t medallion .` then `docker run --env-file ... medallion run`.
 # Everything it keeps (the DuckDB file, answers) is under /data; mount a volume there.
-FROM python:3.13-slim AS build
+FROM python:3.15-slim AS build
 RUN pip install --no-cache-dir uv
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md LICENSE ./
@@ -12,7 +12,7 @@ COPY tests/data tests/data
 COPY tests/fixtures tests/fixtures
 RUN uv build --wheel -o /dist
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 COPY --from=build /src/requirements.txt /dist/*.whl /tmp/install/
 RUN pip install --no-cache-dir --require-hashes -r /tmp/install/requirements.txt \
  && pip install --no-cache-dir --no-deps /tmp/install/*.whl && rm -r /tmp/install \
